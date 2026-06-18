@@ -1,0 +1,25 @@
+# Web Framework & Server
+fastapi>=0.110.0
+uvicorn>=0.28.0
+requests>=2.31.0
+
+# Vector Database & Retrieval
+chromadb>=0.4.24
+rank-bm25>=0.2.2
+
+# LLM Framework & Google GenAI
+langchain-core>=0.1.30
+langchain-google-genai>=1.0.1
+langchain-text-splitters>=0.0.1
+
+# Deep Learning & Machine Learning (สำหรับ MedCPT Encoders)
+torch>=2.2.0
+transformers>=4.38.0
+numpy>=1.26.4
+
+# Graph Database
+neo4j>=5.18.0
+
+# Configuration
+python-dotenv>=1.0.1
+pydantic>=2.6.4
