@@ -1,6 +1,7 @@
 import os
 import json
 import pickle
+import re
 from typing import List, Dict, Any
 import numpy as np
 import torch
@@ -66,14 +67,31 @@ class PubMedMedicalRAGSystemV2:
         return chain.invoke({"title": title, "abstract": abstract})
 
     def extract_and_load_graph(self, text: str):
+        # 💡 เพิ่มคำสั่งควบคุมเรื่องรูปแบบคำ (Singular/Title Case) เข้าไปใน Prompt ของ Gemini โดยตรง
         prompt = ChatPromptTemplate.from_template(
             "จากเนื้อหางานวิจัยทางการแพทย์ต่อไปนี้ ช่วยสกัดความสัมพันธ์ในรูปแบบ JSON list "
             "เพื่อบันทึกเป็นองค์ความรู้ทางการแพทย์ เช่น (Drug)-[TREATS]->(Disease)\n"
+            "ข้อกำหนดสำคัญ:\n"
+            "1. ให้ใช้คำนามในรูปเอกพจน์เสมอ (Singular form)\n"
+            "2. สกัดคำศัพท์ให้เป็นมาตรฐานเดียวกัน เพื่อไม่ให้โหนดแตกตัวซ้ำซ้อน\n"
             "ส่งกลับเฉพาะโครงสร้าง JSON อาเรย์ในรูปแบบนี้เท่านั้น: "
             "[{{\"source\": \"EntityA\", \"relation\": \"RELATION_TYPE\", \"target\": \"EntityB\"}}]\n\n"
             "เนื้อหา: {text}"
         )
         chain = prompt | self.llm | StrOutputParser()
+        
+        # 🛠️ ฟังก์ชันย่อยสำหรับทำ Dynamic Case & Plural Normalization ป้องกันโหนดซ้ำข้ามเคส
+        def _dynamic_normalize(name_string: str) -> str:
+            if not name_string:
+                return ""
+            # เคลียร์ Space และปรับเป็นพิมพ์เล็กทั้งหมดเพื่อหารอยซ้ำ
+            cleaned = " ".join(name_string.strip().split()).lower()
+            # ตัดท้ายคำกรณีพหูพจน์ขั้นพื้นฐาน (เช่น levels -> level, deficiencies -> deficiency)
+            cleaned = re.sub(r'ies\b', 'y', cleaned)
+            cleaned = re.sub(r's\b', '', cleaned)
+            # ส่งกลับในรูปแบบ Title Case เพื่อให้โหนดบนหน้าจอ Neo4j ดูเป็นระเบียบสวยงาม
+            return cleaned.title()
+
         try:
             res = chain.invoke({"text": text})
             clean_res = res.replace("```json", "").replace("```", "").strip()
@@ -81,13 +99,24 @@ class PubMedMedicalRAGSystemV2:
             
             with self.neo4j_driver.session() as session:
                 for rel in relations:
+                    # นำชื่อ Source และ Target มาผ่านกระบวนการล้าง Case และ Space ก่อนยิงเข้า DB
+                    normalized_source = _dynamic_normalize(rel['source'])
+                    normalized_target = _dynamic_normalize(rel['target'])
+                    
+                    # คัดกรองชื่อความสัมพันธ์ (Relation) ให้อยู่ในรูปตัวพิมพ์ใหญ่ UPPER_CASE เสมอตามระบบ Graph
+                    normalized_relation = " ".join(rel['relation'].strip().split()).upper().replace(" ", "_")
+                    
+                    if not normalized_source or not normalized_target or not normalized_relation:
+                        continue
+                        
                     query = (
                         "MERGE (s:MedicalEntity {name: $source}) "
                         "MERGE (t:MedicalEntity {name: $target}) "
-                        f"MERGE (s)-[:{rel['relation']}]->(t)"
+                        f"MERGE (s)-[:{normalized_relation}]->(t)"
                     )
-                    session.run(query, source=rel['source'], target=rel['target'])
-        except Exception:
+                    session.run(query, source=normalized_source, target=normalized_target)
+        except Exception as e:
+            print(f"⚠️ Graph Extraction/Ingestion skipped due to error: {str(e)}")
             pass
 
     def ingest_pubmed_article(self, pmid: str, title: str, abstract: str, metadata: Dict[str, Any]):
