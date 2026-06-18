@@ -1,8 +1,10 @@
 import os
 import json
 import re
+import math
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from fastapi import FastAPI, HTTPException
@@ -150,9 +152,18 @@ def handle_gemini_error(exc: ChatGoogleGenerativeAIError, step_info: str) -> JSO
     
     if "RESOURCE_EXHAUSTED" in error_msg or "429" in error_msg:
         match = re.search(r"retry in ([\d\.]+)\s*s", error_msg)
-        wait_seconds = int(float(match.group(1))) if match else 60
-        reset_time = (datetime.now() + timedelta(seconds=wait_seconds)).strftime("%H:%M:%S")
-        
+        # ceil (not int/truncate): rounding down would tell the client to retry
+        # slightly BEFORE Google's quota has actually reset, risking another 429.
+        wait_seconds = math.ceil(float(match.group(1))) if match else 60
+
+        reset_dt_utc = datetime.now(timezone.utc) + timedelta(seconds=wait_seconds)
+        # ISO 8601 with explicit UTC offset: unambiguous regardless of where the
+        # server is deployed, and includes the date so a reset that crosses
+        # midnight isn't misread as "already passed today".
+        reset_at_iso = reset_dt_utc.isoformat()
+        # Human-friendly local time for the Thai-language hint message.
+        reset_at_local = reset_dt_utc.astimezone(ZoneInfo("Asia/Bangkok")).strftime("%H:%M:%S (%d %b)")
+
         return JSONResponse(
             status_code=429,  
             content={
@@ -160,7 +171,8 @@ def handle_gemini_error(exc: ChatGoogleGenerativeAIError, step_info: str) -> JSO
                 "failed_at": step_info,
                 "message": "โควตาการใช้งาน Gemini API (Free Tier) สำหรับช่วงเวลานี้เต็มแล้ว",
                 "suggested_retry_seconds": wait_seconds,
-                "reset_at": reset_time,
+                "reset_at": reset_at_iso,
+                "reset_at_local": reset_at_local,
                 "hint": "กรุณารอตนระบบแจ้ง หรือผูกบัตรเครดิตใน Google AI Studio เพื่อเปลี่ยนเป็นแผน Pay-As-You-Go"
             }
         )
